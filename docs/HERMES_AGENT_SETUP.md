@@ -3,7 +3,7 @@
 This guide is for installing Builder Doctor into another Hermes agent, including
 agents backed by smaller local models.
 
-It describes the 0.8.10 workflow. Plugin and skill versions should match.
+It describes the 0.8.11 workflow. Plugin and skill versions should match.
 
 If you just want the shortest path, use `docs/QUICKSTART.md` first.
 
@@ -106,10 +106,11 @@ which Builder Doctor tools create or update. The marker contains workflow state,
 not source code or model transcripts. Once mapped, terminal commands that change
 into or directly execute a path outside that project are blocked.
 
-Version 0.8.10 also adds an action-latency gate. After the planning and
-acceptance calls establish the first phase, an empty project must receive a
-small executable source-and-test slice before the agent can spend another turn
-expanding its plan.
+Read `execution_checkpoint.next_required` after planning. For new projects,
+make the first small implementation immediately after recording acceptance.
+The prompt stays active when the folder contains only a package manifest.
+Hermes invokes the guards at tool boundaries. They cannot interrupt a model
+mid-generation.
 
 If the toolset is not visible, run:
 

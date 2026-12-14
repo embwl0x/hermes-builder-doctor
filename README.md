@@ -3,7 +3,7 @@
 Generic builder guardrails for Hermes agents running local or OpenAI-compatible
 models.
 
-Current release: **0.8.10**. See [CHANGELOG.md](CHANGELOG.md) for upgrade notes.
+Current release: **0.8.11**. See [CHANGELOG.md](CHANGELOG.md) for upgrade notes.
 
 Local coding models can be useful builders, but they tend to fail in predictable
 ways: too many files before the first test, repeated full-suite loops, weak
@@ -27,12 +27,11 @@ Hermes configuration, API keys, session logs, or machine-specific paths.
   thin passing test from being mistaken for completion of the requested scope.
 - `builder_receipt`: final handoff summary with files, checks, and warnings.
 - Hermes hooks that enforce staging inside Builder Doctor-marked projects:
-  three write/patch calls trigger a verification gate before more edits can run,
-  passing verification
-  requires budget/receipt before more edits, failed verification allows two
-  repair patches before another check, edits are anchored to the mapped project
-  root, terminal commands cannot `cd` into or execute scripts from another
-  project, and raw terminal verifier loops are redirected back to `builder_verify`.
+  the edit ceiling is three calls per batch, or six for Swift. A pass
+  requires budget and receipt before expanding scope. A failure allows two
+  repair patches before another check. The hooks anchor edits to the mapped
+  root, restrict cross-project terminal commands and direct raw verification
+  attempts back to `builder_verify`.
 
 Supported lanes:
 
@@ -87,12 +86,24 @@ In 0.8.7, only `builder_verify` can establish verification proof. Manual
 checkpoint summaries remain visible history but cannot unlock a receipt or
 shadow a trusted passing verifier record.
 
-In 0.8.10, planning tools return an action deadline until the project contains
-a real implementation slice. After planning, the agent must create a manifest,
-one core module, and one focused test in at most three writes before checking
-its budget and calling `builder_verify`. This prevents reasoning-heavy local
-models from spending an entire build turn planning without producing runnable
-work.
+## Keeping a local model moving
+
+In 0.8.11, start with `execution_checkpoint.next_required` near the top of
+the plan. A manifest alone leaves the first-edit prompt active. Aim for a
+runnable slice in three writes. Builder Doctor can guide the next tool call
+and enforce edit limits when Hermes invokes a hook. The model controls how
+long it thinks between calls.
+
+After a failure, call `builder_failure_plan` with just `project_path`. It can
+read the saved diagnostic without asking the model to retype a compiler log.
+After an evidence change, check `commands_to_verify` on the receipt. For
+example, if two criteria share a file and only one check has run since the
+edit, the list names the other check. Review the commands before running them
+through `builder_verify`.
+
+Checkpoint updates return recent entries and omit repeated proof snapshots.
+Use `builder_resume(action="read")` for full history, or add `compact=true`
+to resume a long build with a shorter response.
 
 ## Repository Layout
 

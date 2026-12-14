@@ -16,7 +16,8 @@ process boundaries.
    - one focused test file
 6. Run `builder_budget`.
 7. Run `builder_verify`.
-8. If verification fails, run `builder_failure_plan` before patching.
+8. If verification fails, call `builder_failure_plan` with just `project_path`.
+   If the state could not be saved, supply the original `verification_result`.
 9. Fix only the first concrete failure.
 10. Update `builder_resume` with completed/deferred layers when needed.
 11. Run `builder_budget` again with `after_verify: true`.
@@ -35,8 +36,12 @@ or receipt.
   rerun it.
 - `already_complete: true` means a successful unchanged receipt already exists;
   stop calling Builder Doctor tools.
-- When `ready_to_report: false`, address only `blocking_warnings`. Rerunning an
-  unchanged verifier or receipt cannot fix a scope, test, or acceptance warning.
+- When `ready_to_report: false`, follow `next_required`. Restore missing
+  artifacts first. Review `commands_to_verify` for missing or stale proof,
+  then run the approved checks through `builder_verify`. A changed shared
+  artifact may require several different checks. Each command appears once.
+- Use `builder_resume(action="read", compact=true)` after compaction. Updates
+  already return a short reply. Use a full read for older decisions or proof.
 - Checkpoint before roughly 70% of the model's context limit. Use 45K only when
   the active limit is unknown.
 
@@ -79,8 +84,8 @@ already_complete response.
   the model fixes one language-specific failure instead of guessing broadly.
 - If `builder_budget` says the slice is over budget, stop adding files,
   verify what exists, and defer the extra scope.
-- If `builder_budget` says the slice is within budget, still cap the next batch
-  at two files or three write/patch calls before another budget/verify gate.
+- Check `enforcement.write_call_limit` before another batch. The usual ceiling
+  is three calls, or six for Swift. Repairs have a separate two-edit limit.
 - If a language lane starts creating many packages or directories, use
   `builder_receipt` to close the verified kernel before adding integrations.
 

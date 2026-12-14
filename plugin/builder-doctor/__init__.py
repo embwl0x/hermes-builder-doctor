@@ -204,6 +204,10 @@ def register(ctx) -> None:
                         "type": "array",
                         "items": {"type": "string"},
                     },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "Return recent checkpoint entries without evidence snapshots or failure logs. Defaults to true for updates and false for reads.",
+                    },
                     "max_items": {
                         "type": "integer",
                         "default": 60,
@@ -304,7 +308,7 @@ def register(ctx) -> None:
         toolset="builder-doctor",
         schema={
             "name": "builder_failure_plan",
-            "description": "Use immediately after failed builder_verify before patching. Summarizes the first concrete failure, returns language-specific repair steps, and keeps the repair loop to one focused patch before rerunning the same verifier.",
+            "description": "After a failed builder_verify, pass project_path alone to read the saved failure. Use the first diagnostic for one focused repair, then rerun the failed command.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -314,7 +318,7 @@ def register(ctx) -> None:
                     },
                     "verification_result": {
                         "type": "object",
-                        "description": "Optional full JSON result returned by builder_verify.",
+                        "description": "Full builder_verify result if saving failed or you need to inspect a specific result.",
                     },
                     "command": {
                         "type": "string",
@@ -322,7 +326,7 @@ def register(ctx) -> None:
                     },
                     "output_tail": {
                         "type": "string",
-                        "description": "Compact verifier output tail, if not passing verification_result.",
+                        "description": "Optional verbatim output for an external failure. Omit when using the saved failure.",
                     },
                     "timed_out": {
                         "type": "boolean",

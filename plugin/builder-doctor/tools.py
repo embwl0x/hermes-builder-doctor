@@ -257,16 +257,22 @@ def _walk_project_files(root: Path, max_files: int = 1000) -> List[Path]:
 
 def _has_implementation_slice(root: Path) -> bool:
     """Return whether a project has begun a real, verifiable implementation."""
-    manifest_names = {"package.json", "Package.swift", "pyproject.toml", "Cargo.toml", "go.mod"}
-    code_suffixes = {
-        ".c", ".cc", ".cpp", ".go", ".h", ".hpp", ".js", ".jsx",
-        ".mjs", ".py", ".rs", ".swift", ".ts", ".tsx", ".vue",
-    }
+    code_suffixes = (SOURCE_EXTS - {".json", ".css"}) | {".c", ".cc", ".cpp", ".h", ".hpp"}
     for path in _walk_project_files(root, max_files=500):
-        if ".hermes-builder" in path.parts:
+        if path.name in {"Package.swift", "setup.py", "conftest.py", "build.rs"}:
             continue
-        if path.name in manifest_names or path.suffix in code_suffixes:
-            return True
+        if path.suffix not in code_suffixes or ".config." in path.name:
+            continue
+        relative = "/" + path.relative_to(root).as_posix().lower()
+        if any(marker in relative for marker in TEST_MARKERS):
+            continue
+        if path.name.startswith("test_") or path.stem.endswith(("_test", "Tests")):
+            continue
+        try:
+            if _is_within_root(path, root) and path.is_file() and path.stat().st_size:
+                return True
+        except OSError:
+            continue
     return False
 
 
@@ -2317,7 +2323,7 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
     seen: set[str] = set()
 
     for line in output.splitlines():
-        m = re.match(r"^(.+?\.swift):(\d+):(\d+):\s*(error|warning):\s*(.+)$", line.strip())
+        m = re.match(r"^(.+?\.swift):(\d+):(?:(\d+):)?\s*(error|warning):\s*(.+)$", line.strip())
         if not m:
             continue
         key = "|".join(m.groups())
@@ -2325,15 +2331,17 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
             continue
         seen.add(key)
         diagnostics.append({
-            "kind": "swift-compiler",
+            "kind": "xctest-failure" if "XCTAssert" in m.group(5) or "XCTFail" in m.group(5) else "swift-compiler",
             "file": m.group(1),
             "line": int(m.group(2)),
-            "column": int(m.group(3)),
+            "column": int(m.group(3)) if m.group(3) else None,
             "severity": m.group(4),
-            "message": m.group(5),
+            "message": m.group(5)[:500],
         })
-        if len(diagnostics) >= 12:
+        if len(diagnostics) >= 12 and m.group(4) == "error":
             break
+    # Reserve space for errors even when the compiler emits warnings first.
+    diagnostics = sorted(diagnostics, key=lambda item: item["severity"] == "warning")[:12]
 
     for line in output.splitlines():
         stripped = line.strip()
@@ -2366,8 +2374,8 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
         diagnostics.append({
             "kind": "xctest-failure",
             "test": m.group(1),
-            "location": m.group(2),
-            "message": "XCTest case failed.",
+            "duration": m.group(2),
+            "message": f"XCTest case failed: {m.group(1)}",
         })
         if len(diagnostics) >= 16:
             break
@@ -2472,6 +2480,22 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
         })
         if len(diagnostics) >= 20:
             break
+
+    # Node prints the assertion separately from its first user-code frame.
+    node_error = re.search(r"^(\w*Error(?: \[\w+\])?:[^\n]*)", output, re.MULTILINE)
+    if node_error and re.search(r"\b(?:node|npm|pnpm|yarn|bun)\b", command):
+        frame = re.search(
+            r"^\s*at (?:[^\n]*?\()?(?:file://)?((?:/|\./|\.\./)[^\n]+?\.(?:[cm]?js|tsx?)):(\d+):(\d+)\)?\s*$",
+            output[node_error.end():], re.MULTILINE,
+        )
+        if frame:
+            diagnostics.insert(0, {
+                "kind": "node-location",
+                "file": frame.group(1),
+                "line": int(frame.group(2)),
+                "column": int(frame.group(3)),
+                "message": node_error.group(1)[:500],
+            })
 
     rust_context: Dict[str, Any] = {}
     for line in output.splitlines():
@@ -2601,6 +2625,7 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
         if len(diagnostics) >= 20:
             break
 
+    diagnostics.sort(key=lambda item: item.get("severity") == "warning" or item["kind"] == "test-summary")
     if timed_out:
         suggested_next.append("Shrink the verification scope before increasing timeout; avoid launching apps or watchers.")
     if any(item.get("kind") in {"typescript-compiler", "node-location"} for item in diagnostics):
@@ -2640,7 +2665,7 @@ def _failure_guidance(command: str, output: str, timed_out: bool = False) -> Dic
 
 
 def _diagnostic_file(diagnostic: Dict[str, Any]) -> str:
-    value = diagnostic.get("file") or diagnostic.get("location") or ""
+    value = diagnostic.get("file") or ""
     if isinstance(value, str) and ":" in value and not value.endswith((".swift", ".py", ".rs", ".go")):
         return value.split(":", 1)[0]
     return str(value or "")
@@ -2648,7 +2673,7 @@ def _diagnostic_file(diagnostic: Dict[str, Any]) -> str:
 
 def _diagnostic_summary(diagnostic: Dict[str, Any]) -> str:
     if not diagnostic:
-        return "No structured diagnostic was parsed; use the output tail and rerun the smallest verifier."
+        return "No structured diagnostic found. Inspect the first failure in the output before retrying."
     kind = str(diagnostic.get("kind", "diagnostic"))
     message = str(diagnostic.get("message") or diagnostic.get("test") or diagnostic.get("code") or "")
     location = _diagnostic_file(diagnostic)
@@ -2804,6 +2829,21 @@ def _repair_recipe(language: str, diagnostic: Dict[str, Any], command: str, zero
     return recipe
 
 
+def _bounded_failure_tail(output: str) -> str:
+    """Keep the first Swift error and the newest complete lines within the saved budget."""
+    if len(output) <= 8000:
+        return output
+    first_error = re.search(r"^.+?\.swift:\d+:(?:\d+:)?\s*error:.*$", output, re.MULTILINE)
+    prefix = ""
+    if first_error and first_error.start() < len(output) - 8000:
+        prefix = _clip(first_error.group(), 1000) + "\n"
+    tail = output[-(8001 - len(prefix)):]
+    complete_lines = tail.partition("\n")[2]
+    if not complete_lines.strip():
+        return prefix or _clip(output, 7900)
+    return prefix + complete_lines
+
+
 def _extract_failure_input(args: Dict[str, Any]) -> Dict[str, Any]:
     verification_result = args.get("verification_result")
     if isinstance(verification_result, str):
@@ -2859,20 +2899,27 @@ def builder_failure_plan(args: Dict[str, Any], **_: Any) -> str:
         })
 
     failure = _extract_failure_input(args)
-    if not failure["command"] and not failure["output_tail"]:
-        try:
-            saved_state = _load_state(root)
-            saved_guard = _guard_from_state(saved_state)
-            saved_failure = saved_guard.get("last_failure")
-            if isinstance(saved_failure, dict):
-                failure = {
-                    "command": str(saved_failure.get("command") or ""),
-                    "output_tail": str(saved_failure.get("output_tail") or ""),
-                    "timed_out": bool(saved_failure.get("timed_out")),
-                    "zero_tests": bool(saved_failure.get("zero_tests")),
-                }
-        except Exception:
-            pass
+    state = _load_state(root)
+    guard = _anchor_guard(root, _guard_from_state(state))
+    saved = guard.get("last_failure")
+    # Models often paraphrase compiler output and lose its line numbers.
+    # Recover only the current failure for the same command, before any repair.
+    if (
+        isinstance(saved, dict)
+        and guard.get("last_verify_success") is False
+        and not guard.get("writes_since_verify")
+        and (not failure["command"] or failure["command"].strip() == saved.get("command"))
+        and not args.get("verification_result")
+        and not failure["timed_out"] and not failure["zero_tests"]
+    ):
+        supplied_diagnostics = _failure_guidance(failure["command"], failure["output_tail"])["diagnostics"]
+        if not supplied_diagnostics and (saved.get("output_tail") or not failure["output_tail"]):
+            failure = _extract_failure_input({
+                "command": saved.get("command"),
+                "output_tail": saved.get("output_tail") or failure["output_tail"],
+                "timed_out": saved.get("timed_out"),
+                "zero_tests_detected": saved.get("zero_tests"),
+            })
     command = failure["command"] or "builder_verify"
     output_tail = failure["output_tail"]
     timed_out = bool(failure["timed_out"])
@@ -2882,21 +2929,23 @@ def builder_failure_plan(args: Dict[str, Any], **_: Any) -> str:
     first = diagnostics[0] if diagnostics else {}
     language = _language_from_command(root, command)
     target_file = _diagnostic_file(first)
-    target_path = str((root / target_file).resolve()) if target_file and not Path(target_file).is_absolute() else target_file
+    target_path = ""
+    if target_file:
+        candidate = (root / target_file).resolve()
+        if _is_within_root(candidate, root):
+            target_path = str(candidate)
     recipe = _repair_recipe(language, first, command, zero_tests, timed_out)
     language_policy = _language_stage_policy(root)
 
     read_files = [target_path] if target_path else []
     if language == "rust" and first.get("kind") == "rust-test-failure":
         read_files.append(str(root / "src"))
-    if language == "swift" and first.get("kind") == "xctest-failure":
+    if language == "swift" and first.get("kind") == "xctest-failure" and not target_path:
         read_files.append(str(root / "Tests"))
 
     state_recorded = False
     state_warning = ""
     try:
-        state = _load_state(root)
-        guard = _anchor_guard(root, _guard_from_state(state))
         guard["failure_plan_required"] = False
         guard["last_failure_plan_at"] = _now_iso()
         guard["last_failure_plan_command"] = command
@@ -2911,6 +2960,7 @@ def builder_failure_plan(args: Dict[str, Any], **_: Any) -> str:
         "success": True,
         "project_path": str(root),
         "summary": _diagnostic_summary(first),
+        "failure_excerpt": "" if first else _clip(output_tail.strip(), 800),
         "language_profile": language,
         "policy": language_policy,
         "command": command,
@@ -3828,7 +3878,7 @@ def builder_verify(args: Dict[str, Any], **_: Any) -> str:
     summary = f"Ran {len(commands)} command(s); {len(failures)} failure(s)."
     next_required: List[str] = []
     if any_failure:
-        next_required.append("Call builder_failure_plan with this failed verifier result before patching.")
+        next_required.append("Call builder_failure_plan with project_path only. It reads the saved failure directly.")
         next_required.append("Patch one concrete failure, then rerun builder_verify; do not add new features.")
         next_required.append("Make at most two focused patches before rerunning builder_verify; do not stack broad patch bursts.")
     elif missing_required_tests:
@@ -3889,7 +3939,8 @@ def builder_verify(args: Dict[str, Any], **_: Any) -> str:
             first_failure = failures[0] if failures and isinstance(failures[0], dict) else {}
             guard["last_failure"] = {
                 "command": str(first_failure.get("command") or ""),
-                "output_tail": str(first_failure.get("output_tail") or "")[-8000:],
+                # Keep complete lines so clipping cannot turn an absolute path into a fake relative path.
+                "output_tail": _bounded_failure_tail(str(first_failure.get("output_tail") or "")),
                 "timed_out": bool(first_failure.get("timed_out")),
                 "zero_tests": bool(first_failure.get("zero_tests_detected")),
                 "recorded_at": _now_iso(),
@@ -3913,14 +3964,16 @@ def builder_verify(args: Dict[str, Any], **_: Any) -> str:
         state_recorded = True
     except Exception as exc:
         state_warning = f"Could not update .hermes-builder/state.json: {exc}"
+        if any_failure:
+            next_required[0] = "Pass this result as verification_result to builder_failure_plan because saving failed."
     return _json({
         "success": not any_failure,
+        "next_required": next_required,
         "project_path": project_path,
         "commands": results,
         "failures": failures,
         "missing_required_tests": missing_required_tests,
         "summary": summary,
-        "next_required": next_required,
         "state_recorded": state_recorded,
         "state_warning": state_warning,
     })
@@ -4234,6 +4287,7 @@ def builder_acceptance(args: Dict[str, Any], **_: Any) -> str:
         "satisfied": evaluation["satisfied"],
         "unsatisfied": evaluation["unsatisfied"],
         "all_satisfied": receipt_ready,
+        "commands_to_verify": evaluation.get("commands_to_verify", []),
         "reason": evaluation["reason"],
         "state_recorded": True,
         "already_complete": already_complete,
@@ -4313,6 +4367,7 @@ def _evaluate_acceptance(root: Path, state: Dict[str, Any]) -> Dict[str, Any]:
     unsatisfied: List[Dict[str, Any]] = []
     reasons: List[str] = []
     seen_ids: set[str] = set()
+    commands_to_verify: List[str] = []
     for criterion in criteria:
         if not isinstance(criterion, dict):
             unsatisfied.append({"id": "", "satisfied": False, "invalid": ["Criterion is not an object."]})
@@ -4353,19 +4408,27 @@ def _evaluate_acceptance(root: Path, state: Dict[str, Any]) -> Dict[str, Any]:
 
         missing_verification = [cmd for cmd in verification_commands if cmd not in successful_commands]
         changed_evidence: List[str] = []
+        stale_commands: List[str] = []
         for command in verification_commands:
             if command not in successful_commands:
                 continue
             recorded_evidence = latest_by_command[command].get("acceptance_evidence")
             if not isinstance(recorded_evidence, dict):
                 changed_evidence.extend(evidence_paths)
+                stale_commands.append(command)
                 continue
             for evidence_path in evidence_paths:
                 if evidence_path in missing_evidence or evidence_path in unsafe_evidence:
                     continue
                 if recorded_evidence.get(evidence_path) != current_evidence.get(evidence_path):
                     changed_evidence.append(evidence_path)
+                    if command not in stale_commands:
+                        stale_commands.append(command)
         changed_evidence = list(dict.fromkeys(changed_evidence))
+        if not (invalid or missing_evidence or unsafe_evidence):
+            for command in verification_commands:
+                if command in missing_verification or command in stale_commands:
+                    commands_to_verify.append(command)
         criterion_satisfied = (
             not invalid
             and not missing_evidence
@@ -4382,6 +4445,7 @@ def _evaluate_acceptance(root: Path, state: Dict[str, Any]) -> Dict[str, Any]:
             "unsafe_evidence": unsafe_evidence,
             "missing_verification": missing_verification,
             "changed_evidence": changed_evidence,
+            "stale_commands": stale_commands,
             "invalid": invalid,
             "satisfied": criterion_satisfied,
         }
@@ -4408,6 +4472,7 @@ def _evaluate_acceptance(root: Path, state: Dict[str, Any]) -> Dict[str, Any]:
         "satisfied": satisfied,
         "unsatisfied": unsatisfied,
         "all_satisfied": all_satisfied,
+        "commands_to_verify": list(dict.fromkeys(commands_to_verify)),
         "reason": reason,
     }
 
@@ -4810,6 +4875,7 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
         manager = node_info.get("package_manager") or _node_package_manager(root) or "npm"
         verify_command = f"{manager} run build or {manager} run test after adding scripts"
 
+    write_limit = _write_call_limit(root)
     phases: List[Dict[str, Any]] = [
         {
             "id": "map-and-risk",
@@ -4834,7 +4900,7 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
             "id": "scaffold",
             "title": "Scaffold the thin working slice",
             "goal": "Create the minimal runnable shell, scripts, and directory layout before adding breadth.",
-            "max_file_batch": 4,
+            "max_file_batch": 3,
             "tools": ["write_file", "builder_budget", "builder_resume", "builder_verify"],
             "done_when": "The project has explicit build/test scripts and a runnable minimal path.",
             "verification": verify_command or "Add a small self-check command, then run builder_verify.",
@@ -4844,7 +4910,7 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
             "id": "localize-change",
             "title": "Localize the change surface",
             "goal": "Identify the smallest set of modules needed for the objective and avoid unrelated rewrites.",
-            "max_file_batch": 4,
+            "max_file_batch": write_limit,
             "tools": ["read_file", "builder_resume"],
             "done_when": "Files to touch are listed and the plan has a narrow module boundary.",
         })
@@ -4882,7 +4948,7 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
             "id": "core",
             "title": domain_title,
             "goal": "Implement the main user-visible behavior as a small vertical slice.",
-            "max_file_batch": 4,
+            "max_file_batch": write_limit,
             "tools": ["write_file", "builder_resume", "builder_verify"],
             "done_when": "The central workflow works with representative data and no placeholders in the critical path.",
             "verification": verify_command or "Run the smallest available check through builder_verify.",
@@ -4891,7 +4957,7 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
             "id": "hardening",
             "title": "Hardening and edge cases",
             "goal": "Add validation, empty/error states, persistence boundaries, and focused tests.",
-            "max_file_batch": 4,
+            "max_file_batch": write_limit,
             "tools": ["builder_doctor", "builder_budget", "builder_resume", "builder_verify"],
             "done_when": "High-risk branches have tests or an explicit manual proof path.",
             "verification": verify_command or "Run targeted tests through builder_verify.",
@@ -4915,7 +4981,14 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
         },
     ])
 
-    phases = phases[:max_phases]
+    # A short plan still needs an implementation step and a final receipt.
+    if max_phases < len(phases):
+        # Mapping already ran. Prioritize the objective, core work and receipt.
+        essential = {"state-seed", "core", "receipt"}
+        optional = [phase["id"] for phase in phases if phase["id"] not in essential]
+        included = essential.union(optional[:max_phases - len(essential)])
+        phases = [phase for phase in phases if phase["id"] in included]
+    implementation_started = _has_implementation_slice(root)
     state_recorded = False
     state_warning = ""
     scope_contract = {
@@ -4949,11 +5022,28 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
             "objective_terms": [],
             "next_required": "Call builder_resume action=update with objective set to the concrete user request before source edits.",
         }
+    if not state_recorded or guard.get("objective_required"):
+        plan_action = "Save the requested objective with builder_resume(action=update) before editing."
+    elif guard.get("failure_plan_required"):
+        plan_action = "Call builder_failure_plan with project_path only before editing."
+    elif guard.get("receipt_required"):
+        plan_action = "Close the verified stage with builder_budget(after_verify=true) and builder_receipt."
+    elif guard.get("verify_required"):
+        plan_action = "Call builder_budget and builder_verify before making more edits."
+    elif implementation_started:
+        plan_action = "Confirm acceptance, then make one focused edit for the objective before expanding the plan."
+    else:
+        plan_action = _first_slice_action()
     return _json({
         "success": True,
         "project_path": str(root),
         "objective": objective,
         "summary": f"Created a {len(phases)}-phase build plan for {project_map['name']}.",
+        "execution_checkpoint": {
+            "implementation_started": implementation_started,
+            "write_call_limit": write_limit,
+            "next_required": [plan_action],
+        },
         "project_signals": {
             "name": project_map["name"],
             "package_manager": project_map["package_manager"],
@@ -4971,21 +5061,13 @@ def builder_plan(args: Dict[str, Any], **_: Any) -> str:
         "state_recorded": state_recorded,
         "state_warning": state_warning,
         "phases": phases,
-        "execution_checkpoint": {
-            "implementation_started": _has_implementation_slice(root),
-            "next_required": (
-                [] if _has_implementation_slice(root) else [_first_slice_action()]
-            ),
-        },
         "rules": [
             "Touch no more than the phase max_file_batch before verifying or recording state.",
             f"Use the {language_policy['preset']} first slice: " + "; ".join(language_policy["first_slice"]),
             "Forbidden in this first slice: " + "; ".join(language_policy["forbidden"]),
-            "Hard stop after 4 file writes/patches in one phase: run builder_verify before expanding scope.",
-            _first_slice_action(),
+            f"Verify after at most {write_limit} write_file/patch calls per batch, or sooner if the guard requires it.",
             "Call builder_budget after each source/test batch and after successful verification; if it reports over_budget, stop adding scope and receipt/defer.",
             "Before source edits, call builder_acceptance action=replace with non-empty criteria; each criterion needs project evidence paths and exact builder_verify commands.",
-            "After builder_budget reports within budget, the next source/test batch is still capped at two files or three write_file/patch calls before builder_verify.",
             "For super-complex objectives, build a verified kernel first and record deferred layers instead of attempting the full system in one turn.",
             "Before writing source, choose stable language identity and keep it consistent: Node module style, Swift target names, Python import root, Rust crate/module names, and one Go package name per directory.",
             "For Go, if builder_map shows mixed_package_dirs or builder_verify reports found packages X and Y, fix package declarations or move files before behavior work.",
@@ -5143,7 +5225,9 @@ def builder_resume(args: Dict[str, Any], **_: Any) -> str:
     }[action]
     next_required: List[str] = []
     guard = _anchor_guard(root, _guard_from_state(state))
-    if action in {"update", "replace"} and "verification" in args:
+    if guard.get("failure_plan_required"):
+        next_required.append("Call builder_failure_plan with project_path only before editing.")
+    elif action in {"update", "replace"} and "verification" in args:
         if guard.get("last_verify_success") is True:
             next_required.extend([
                 "The manual verification summary was saved as a note; the trusted passing builder_verify checkpoint remains authoritative.",
@@ -5164,16 +5248,35 @@ def builder_resume(args: Dict[str, Any], **_: Any) -> str:
             "The current stage has reached its write budget.",
             "Call builder_budget, then builder_verify before writing more files.",
         ])
-    elif action in {"update", "replace"} and not _has_implementation_slice(root):
+    elif guard.get("last_verify_success") is False:
+        next_required.append("Repair one reported cause, then rerun the failed command through builder_verify.")
+    elif guard.get("last_receipt_ready"):
+        next_required.append("The previous stage was receipted. Start a new stage only for a new request.")
+    elif state.get("objective") and not _has_implementation_slice(root):
         next_required.append(_first_slice_action())
+
+    # Keep full proof on disk. Acknowledging a checkpoint should not replay
+    # every evidence fingerprint and previous compiler log into the model.
+    compact = bool(args.get("compact", action != "read"))
+    response_state = state
+    if compact:
+        response_state = dict(state)
+        for field in ("completed", "next_steps", "decisions", "files_touched", "notes"):
+            response_state[field] = _listify(state.get(field))[-5:]
+        response_state["guard"] = {key: value for key, value in guard.items() if key != "last_failure"}
+        response_state["verification"] = [
+            {key: value for key, value in record.items() if key != "acceptance_evidence"}
+            for record in _listify(state.get("verification"))[-3:] if isinstance(record, dict)
+        ]
     return _json({
         "success": True,
         "project_path": str(root),
         "state_path": str(path),
         "state_exists": existed or action in {"update", "replace"},
         "summary": f"{summary_action} builder resume state.",
-        "state": state,
         "next_required": next_required,
+        "compact": compact,
+        "state": response_state,
     })
 
 
@@ -5218,6 +5321,7 @@ def builder_receipt(args: Dict[str, Any], **_: Any) -> str:
             "project_path": str(root),
             "state_path": str(state_path),
             "ready_to_report": True,
+            "commands_to_verify": [],
             "already_complete": True,
             "blocking_warnings": [],
             "summary": "This unchanged stage already has a successful receipt.",
@@ -5299,6 +5403,25 @@ def builder_receipt(args: Dict[str, Any], **_: Any) -> str:
     if project_map.get("go") and not project_map.get("go", {}).get("test_files"):
         warnings.append("Go module has no sampled *_test.go files; go test may only prove compilation.")
     ready_to_report = not blocking_warnings and not warnings
+    commands_to_verify = acceptance.get("commands_to_verify", [])
+    if ready_to_report:
+        next_required = ["Stage complete. Stop calling builder tools and send the final answer now."]
+    elif guard.get("failure_plan_required"):
+        next_required = ["Call builder_failure_plan with project_path only before repairing the failed check."]
+    elif guard.get("last_verify_success") is False:
+        next_required = ["Follow the repair plan and rerun the failing command through builder_verify."]
+    elif commands_to_verify and not any(
+        item.get("missing_evidence") or item.get("unsafe_evidence") or item.get("invalid")
+        for item in acceptance["unsatisfied"]
+    ):
+        next_required = [
+            "Review commands_to_verify and pass the approved checks to builder_verify. "
+            "Then call builder_budget(after_verify=true) and builder_receipt once."
+        ]
+    elif not blocking_warnings and not guard.get("last_budget_after_verify"):
+        next_required = ["Call builder_budget(after_verify=true), then builder_receipt once."]
+    else:
+        next_required = ["Resolve the listed warnings before retrying. Do not repeat an unchanged receipt."]
 
     receipt = {
         "project": project_map["name"],
@@ -5387,6 +5510,8 @@ def builder_receipt(args: Dict[str, Any], **_: Any) -> str:
         "project_path": str(root),
         "state_path": str(state_path),
         "ready_to_report": ready_to_report,
+        "next_required": next_required,
+        "commands_to_verify": commands_to_verify,
         "blocking_warnings": blocking_warnings,
         "summary": (
             f"Receipt for {project_map['name']}: "
@@ -5395,13 +5520,6 @@ def builder_receipt(args: Dict[str, Any], **_: Any) -> str:
             f"{len(blocking_warnings) + len(warnings)} warning(s)."
         ),
         "receipt": receipt,
-        "next_required": (
-            ["Stage complete. Stop calling builder tools and send the final answer now."]
-            if ready_to_report
-            else [
-                "Address the blocking_warnings only. Do not rerun an unchanged verifier or receipt."
-            ]
-        ),
         "state_recorded": state_recorded,
         "state_warning": state_warning,
     })

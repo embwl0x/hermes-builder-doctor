@@ -2,6 +2,20 @@
 
 All notable Builder Doctor behavior changes are recorded here.
 
+## 0.8.11 — 2026-12-14
+
+- Put the next implementation step near the top of the plan. Keep the prompt
+  active for manifest-only projects and keep core work and the receipt in
+  short plans. Report the same edit ceiling as the guard.
+- Return compact checkpoint acknowledgements on update and replace. Full
+  history stays on disk. Reads still return full state unless compact is set.
+- Guide repairs from the saved verifier output. Recover missing diagnostics
+  from matching failures, recognize line-only XCTest assertions and Node
+  stack frames, and keep elapsed times out of file paths.
+- List stale checks per acceptance criterion and deduplicate the commands
+  needing fresh proof across criteria. A blocked receipt names the next step.
+  The plugin never runs those suggestions automatically.
+
 ## 0.8.10 — 2026-08-16
 
 - Add an action-latency gate to `builder_plan`, `builder_doctor`,

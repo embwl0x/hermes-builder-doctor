@@ -5,7 +5,7 @@ description: >
   build, create, repair, refactor, test, or verify a software app/project. It
   maps, plans, checkpoints, diagnoses, verifies, and receipts complex software
   builds so agents avoid repeated full-suite thrash and survive compaction.
-version: 0.8.10
+version: 0.8.11
 author: Hermes Builder Doctor Contributors
 license: MIT
 metadata:
@@ -112,7 +112,9 @@ Hard gate for large builds:
   `builder_budget` and `builder_verify`. Do not spend another reasoning-only
   turn designing the whole project; put uncertainty into the focused test and
   let the verifier expose the first concrete gap.
-- After three `write_file`/`patch` calls in a phase, the hook will block more edits until you verify.
+- Follow `execution_checkpoint.next_required` and check `write_call_limit`.
+  The hook caps a batch at three edits, or six for Swift. Keep the initial
+  slice small even when the ceiling is higher.
 - Once `.hermes-builder/state.json` exists, Builder Doctor blocks source edits
   until `objective` is recorded. If this fires, call `builder_resume` with
   `action: "update"` and the concrete user request in `objective`.
@@ -123,13 +125,15 @@ Hard gate for large builds:
 - For super-complex prompts, build a verified kernel first: manifest/config, one or two core modules, one focused test file, then `builder_verify`.
 - Treat broad systems as staged layers. Finish the current verified layer and record deferred layers in `builder_resume` / `builder_receipt` instead of attempting the whole system in one turn.
 - After each source/test batch, call `builder_budget`. If it reports `over_budget: true`, do not add files; verify the current slice, receipt it, and defer the extra scope.
-- When `builder_budget` reports the phase is still within budget, the next batch is still capped at two files or three write/patch calls before another `builder_budget`/`builder_verify`.
+- Use the current `builder_budget.enforcement.write_call_limit` for later batches.
 - After the first `builder_verify`, do not expand scope. Fix only verification failures.
 - A compile/check-only success is not final if source exists but focused tests are missing. Add a real discovered test file and rerun the language test verifier before `builder_receipt`.
 - A passing verifier is not final if `builder_budget` or `builder_receipt`
   reports an under-covered `scope_contract`. Add one small source/test batch
   for the missing objective anchors, then rerun `builder_verify`.
-- When `builder_verify` fails, call `builder_failure_plan` with the failed verifier result before patching. Follow its first diagnostic and one-file repair guidance.
+- When `builder_verify` fails, call `builder_failure_plan` with only `project_path`.
+  If the verifier could not save state, pass its original `verification_result`.
+  Read the first diagnostic before making a focused repair.
 - If verification still fails after one focused fix pass, call `builder_failure_plan` again for the new first failure or call `builder_receipt` and report the remaining failure instead of continuing indefinitely.
 - Before context grows past roughly 70% of the active model limit, force a
   receipt/checkpoint instead of starting another feature pass. If the limit is
@@ -193,6 +197,14 @@ After the intended verifier commands pass, call `builder_acceptance` with
 a successful post-contract `builder_verify` record must be resolved before
 final receipt. The latest result for each exact command wins. If an evidence
 artifact changes after verification, rerun the verifier before receipt.
+
+Each criterion tracks its own evidence. When several criteria share a file,
+each check that depends on that file needs to pass after its last edit.
+See `changed_evidence` and `stale_commands` for each criterion. Review the
+combined `commands_to_verify` on acceptance or receipt. Restore missing
+evidence first, then run approved checks through `builder_verify`, budget
+and receipt once.
+
 Replacing or updating the acceptance contract opens a new evidence stage and
 invalidates the old completion lock; implement that contract before verifying.
 
@@ -371,6 +383,7 @@ Returns JSON:
 Inputs:
 - `project_path` (string, required)
 - `action` (string, optional, default `read`; one of `read`, `update`, `replace`, `clear`)
+- `compact` (bool, optional, defaults to true for update and replace, false for read)
 - `objective`, `status`, `phase` / `current_phase` (strings, optional)
 - `completed`, `next_steps`, `decisions`, `files` / `files_touched`, `verification`, `notes` (arrays, optional)
 
@@ -381,6 +394,9 @@ Returns JSON:
 - `state_exists` (bool)
 - `summary` (string)
 - `state` (object)
+- `compact` (bool). Updates and replacements default to the five latest entries
+  per checkpoint list and three recent verification records, omitting evidence
+  snapshots and the saved failure log. Full history stays in the project.
 
 ### builder_verify
 
@@ -416,7 +432,7 @@ Returns JSON:
 
 Inputs:
 - `project_path` (string, required)
-- `verification_result` (object, optional; pass the full JSON result from `builder_verify` when available)
+- `verification_result` (object, optional for an explicit result or a failed state save)
 - `command` (string, optional)
 - `output_tail` (string, optional)
 - `timed_out` (bool, optional)
